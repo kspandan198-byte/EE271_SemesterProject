@@ -7,651 +7,304 @@ module FP32_ACC_Pipeline(
     input wire fraction_sign,
     input wire [2:0] product_class,
     input wire [31:0] acc_in_fp32,
-    output reg [31:0] acc_out_fp32);
+    output reg [31:0] acc_out_fp32,
+    output reg        valid_out);
 
-    localparam  [2:0] ZERO = 3'b000;
+    localparam  [2:0] ZERO      = 3'b000;
     localparam  [2:0] SUBNORMAL = 3'b001;
-    localparam  [2:0] NORMAL = 3'b010;
-    localparam  [2:0] INFINITY = 3'b011;
-    localparam  [2:0] NaN = 3'b100;
+    localparam  [2:0] NORMAL    = 3'b010;
+    localparam  [2:0] INFINITY  = 3'b011;
+    localparam  [2:0] NaN       = 3'b100;
+
+    localparam [31:0] QNAN = 32'h7FC00000;
+
+    //========================================================================
+    // Valid chain (only registers with reset)
+    //========================================================================
+    reg v1, v2, v3, v4;
+
+    always @(posedge clk) begin
+        if (rst) begin
+            v1 <= 1'b0;
+            v2 <= 1'b0;
+            v3 <= 1'b0;
+            v4 <= 1'b0;
+        end
+        else begin
+            v1 <= en;
+            v2 <= v1;
+            v3 <= v2;
+            v4 <= v3;
+        end
+    end
+
+    //========================================================================
+    // Functions
+    //========================================================================
+
+    // Right shift with sticky OR-ed into bit 0.
+    // Sticky comes from a mask derived from the shift amount, so it is
+    // computed in parallel with the shifter (not chained through its levels).
+    function [27:0] shr_sticky;
+        input [27:0] value;
+        input [7:0]  shamt;
+        reg   [27:0] mask;
+        reg   [27:0] shifted;
+        reg          sticky;
+        begin
+            if (|shamt[7:5]) begin
+                shifted = 28'b0;
+                sticky  = |value;
+            end
+            else begin
+                mask    = ~(28'hFFFFFFF << shamt[4:0]);
+                sticky  = |(value & mask);
+                shifted = value >> shamt[4:0];
+            end
+            shifted[0] = shifted[0] | sticky;
+            shr_sticky = shifted;
+        end
+    endfunction
+
+    // Parallel leading-zero count of a 27-bit vector (result valid if v != 0).
+    // Each stage looks at fixed slices of x and only the final select depends
+    // on the earlier count bits, so there is no serial shift in the count.
+    function [4:0] lzc27;
+        input [26:0] v;
+        reg   [31:0] x;
+        reg   [4:0]  n;
+        begin
+            x    = {v, 5'b0};
+            n[4] = ~|x[31:16];
+            n[3] = ~|x[31 - 16*n[4]   -: 8];
+            n[2] = ~|x[31 - 8*n[4:3]  -: 4];
+            n[1] = ~|x[31 - 4*n[4:2]  -: 2];
+            n[0] = ~ x[31 - 2*n[4:1]];
+            lzc27 = n;
+        end
+    endfunction
+
+    //========================================================================
+    // Stage 1: unpack accumulator, exponent difference, swap, special cases
+    //========================================================================
+    wire        a_sign      = acc_in_fp32[31];
+    wire [7:0]  a_exp       = acc_in_fp32[30:23];
+    wire [22:0] a_frac      = acc_in_fp32[22:0];
+
+    wire a_exp_zero  = (a_exp  == 8'h00);
+    wire a_exp_ones  = (a_exp  == 8'hFF);
+    wire a_frac_zero = (a_frac == 23'b0);
+
+    wire a_is_zero = a_exp_zero & a_frac_zero;
+    wire a_is_inf  = a_exp_ones & a_frac_zero;
+    wire a_is_nan  = a_exp_ones & ~a_frac_zero;
+
+    wire p_is_zero = (product_class == ZERO);
+    wire p_is_inf  = (product_class == INFINITY);
+    wire p_is_nan  = (product_class == NaN);
+
+    // Unbiased exponents. Zero and subnormal accumulators both use -126, so
+    // the common exponent is never below -126 (tiny products are denormalized
+    // here, in the aligner).
+    wire [23:0]       a_sig   = {~a_exp_zero, a_frac};
+    wire signed [8:0] a_exp_u = a_exp_zero ? -9'sd126
+                                           : ($signed({1'b0, a_exp}) - 9'sd127);
+    wire signed [8:0] p_exp_u = {normalized_exponent[7], normalized_exponent};
+
+    // Both subtractions in parallel; compare is just the sign of the first
+    wire signed [8:0] d_pa = p_exp_u - a_exp_u;
+    wire signed [8:0] d_ap = a_exp_u - p_exp_u;
+    wire              p_ge = ~d_pa[8];
+
+    // 28-bit significands: [27]=0, [26]=leading one, [25:3]=fraction, [2:0]=GRS
+    wire [27:0] p_sig28 = {1'b0, normalized_fraction, 5'b0};
+    wire [27:0] a_sig28 = {1'b0, a_sig, 3'b0};
+
+    wire [27:0]       big_c        = p_ge ? p_sig28       : a_sig28;
+    wire [27:0]       small_c      = p_ge ? a_sig28       : p_sig28;
+    wire              big_sign_c   = p_ge ? fraction_sign : a_sign;
+    wire              small_sign_c = p_ge ? a_sign        : fraction_sign;
+    wire signed [8:0] exp_c        = p_ge ? p_exp_u       : a_exp_u;
+    wire [7:0]        shamt_c      = p_ge ? d_pa[7:0]     : d_ap[7:0];
+
+    // Special-case resolution
+    reg         sp_flag_c;
+    reg  [31:0] sp_res_c;
+
+    always @(*) begin
+        sp_flag_c = 1'b1;
+        sp_res_c  = 32'b0;
+
+        if (a_is_nan || p_is_nan) begin
+            sp_res_c = QNAN;
+        end
+        else if (a_is_inf) begin
+            if (p_is_inf && (a_sign != fraction_sign))
+                sp_res_c = QNAN;
+            else
+                sp_res_c = {a_sign, 8'hFF, 23'b0};
+        end
+        else if (p_is_inf) begin
+            sp_res_c = {fraction_sign, 8'hFF, 23'b0};
+        end
+        else if (p_is_zero) begin
+            if (a_is_zero)
+                sp_res_c = {fraction_sign & a_sign, 31'b0};
+            else
+                sp_res_c = acc_in_fp32;
+        end
+        else begin
+            sp_flag_c = 1'b0;
+        end
+    end
 
     // Stage 1 registers
-    reg [27:0] aligned_fraction_stage1;
-    reg [27:0] aligned_acc_stage1;
-    reg signed [8:0] common_exponent_stage1;
+    reg [27:0]       s1_big, s1_small;
+    reg              s1_big_sign, s1_small_sign;
+    reg signed [8:0] s1_exp;
+    reg [7:0]        s1_shamt;
+    reg              s1_sp_flag;
+    reg [31:0]       s1_sp_res;
 
-    reg fraction_sign_stage1;
-    reg acc_sign_stage1;
-    reg [2:0] product_class_stage1;
-
-    reg acc_is_nan_stage1;
-    reg acc_is_inf_stage1;
-    reg acc_is_zero_stage1;
-    reg [31:0] acc_value_stage1;
-
-    reg valid_stage1;
-
-    //Accumulator Unpack
-    //====================================================
-// Stage 1: Unpack and Align
-//====================================================
-
-wire acc_sign;
-wire [7:0] acc_exponent;
-wire [22:0] acc_fraction;
-wire [2:0] acc_class;
-
-wire acc_is_nan;
-wire acc_is_inf;
-wire acc_is_zero;
-wire acc_is_normal;
-wire acc_is_subnormal;
-
-wire [23:0] acc_significand;
-wire signed [8:0] acc_actual_exponent;
-wire signed [8:0] exponent_extended;
-
-assign acc_exponent = acc_in_fp32[30:23];
-assign acc_fraction = acc_in_fp32[22:0];
-
-function [2:0] classification_fp32(input [7:0] exponent, input [22:0] fraction);
-        begin
-            if (exponent == 8'b0)
-                if (fraction == 23'b0)
-                    classification_fp32 = ZERO;
-                else
-                    classification_fp32 = SUBNORMAL;
-            else if (exponent == 8'b11111111)
-                if (fraction == 23'b0)
-                    classification_fp32 = INFINITY;
-                else
-                    classification_fp32 = NaN;
-            else
-                classification_fp32 = NORMAL;
-        end
-        endfunction
-assign acc_class =
-    classification_fp32(acc_exponent, acc_fraction);
-
-assign acc_is_zero     = (acc_class == ZERO);
-assign acc_is_inf      = (acc_class == INFINITY);
-assign acc_is_nan      = (acc_class == NaN);
-assign acc_is_normal   = (acc_class == NORMAL);
-assign acc_is_subnormal = (acc_class == SUBNORMAL);
-
-assign acc_sign =
-    acc_is_zero ? 1'b0 : acc_in_fp32[31];
-
-assign acc_significand =
-    acc_is_normal   ? {1'b1, acc_fraction} :
-    acc_is_subnormal ? {1'b0, acc_fraction} :
-                       24'b0;
-
-assign exponent_extended =
-    {{1{normalized_exponent[7]}}, normalized_exponent};
-
-assign acc_actual_exponent =
-    acc_is_zero     ? exponent_extended :
-    acc_is_subnormal ? -9'sd126 :
-                       ($signed({1'b0, acc_exponent})
-                        - 9'sd127);
-
-
-// Extended significands with GRS bits
-wire [27:0] fraction_extended;
-wire [27:0] acc_extended;
-
-assign fraction_extended =
-    {1'b0, normalized_fraction, 2'b00, 3'b000};
-
-assign acc_extended =
-    {1'b0, acc_significand, 3'b000};
-
-
-// Right shift with sticky-bit generation
-function [27:0] shift_right_sticky;
-
-    input [27:0] value;
-    input [8:0] shift_amount;
-
-    reg [27:0] shifted_value;
-    reg sticky_value;
-
-    begin
-        shifted_value = value;
-        sticky_value  = 1'b0;
-
-        // Shift amounts greater than or equal to 32
-        if (|shift_amount[8:5]) begin
-            shifted_value = 28'b0;
-            sticky_value  = |value;
-        end
-        else begin
-
-            if (shift_amount[0]) begin
-                sticky_value = sticky_value | shifted_value[0];
-                shifted_value = shifted_value >> 1;
-                shifted_value[0] =
-                    shifted_value[0] | sticky_value;
-            end
-
-            if (shift_amount[1]) begin
-                sticky_value = sticky_value | shifted_value[1:0];
-                shifted_value = shifted_value >> 2;
-                shifted_value[0] =
-                    shifted_value[0] | sticky_value;
-            end
-
-            if (shift_amount[2]) begin
-                sticky_value = sticky_value | shifted_value[3:0];
-                shifted_value = shifted_value >> 4;
-                shifted_value[0] =
-                    shifted_value[0] | sticky_value;
-            end
-
-            if (shift_amount[3]) begin
-                sticky_value = sticky_value | shifted_value[7:0];
-                shifted_value = shifted_value >> 8;
-                shifted_value[0] =
-                    shifted_value[0] | sticky_value;
-            end
-
-            if (shift_amount[4]) begin
-                sticky_value = sticky_value | shifted_value[15:0];
-                shifted_value = shifted_value >> 16;
-                shifted_value[0] =
-                    shifted_value[0] | sticky_value;
-            end
-        end
-
-        shifted_value[0] =
-            shifted_value[0] | sticky_value;
-
-        shift_right_sticky = shifted_value;
+    always @(posedge clk) begin
+        s1_big        <= big_c;
+        s1_small      <= small_c;
+        s1_big_sign   <= big_sign_c;
+        s1_small_sign <= small_sign_c;
+        s1_exp        <= exp_c;
+        s1_shamt      <= shamt_c;
+        s1_sp_flag    <= sp_flag_c;
+        s1_sp_res     <= sp_res_c;
     end
 
-endfunction
+    //========================================================================
+    // Stage 2: align the smaller operand
+    //========================================================================
+    reg [27:0]       s2_big, s2_small;
+    reg              s2_big_sign, s2_small_sign;
+    reg signed [8:0] s2_exp;
+    reg              s2_sp_flag;
+    reg [31:0]       s2_sp_res;
 
-
-// Exponent comparison and alignment
-wire exponent_product_ge_acc;
-wire [8:0] exponent_difference;
-
-reg [27:0] aligned_fraction_comb;
-reg [27:0] aligned_acc_comb;
-reg signed [8:0] common_exponent_comb;
-
-assign exponent_product_ge_acc =
-    (exponent_extended >= acc_actual_exponent);
-
-assign exponent_difference =
-    exponent_product_ge_acc ?
-    (exponent_extended - acc_actual_exponent) :
-    (acc_actual_exponent - exponent_extended);
-
-always @(*) begin
-
-    aligned_fraction_comb = fraction_extended;
-    aligned_acc_comb      = acc_extended;
-
-    if (exponent_product_ge_acc) begin
-        common_exponent_comb = exponent_extended;
-
-        aligned_acc_comb =
-            shift_right_sticky(
-                acc_extended,
-                exponent_difference
-            );
-    end
-    else begin
-        common_exponent_comb = acc_actual_exponent;
-
-        aligned_fraction_comb =
-            shift_right_sticky(
-                fraction_extended,
-                exponent_difference
-            );
+    always @(posedge clk) begin
+        s2_big        <= s1_big;
+        s2_small      <= shr_sticky(s1_small, s1_shamt);
+        s2_big_sign   <= s1_big_sign;
+        s2_small_sign <= s1_small_sign;
+        s2_exp        <= s1_exp;
+        s2_sp_flag    <= s1_sp_flag;
+        s2_sp_res     <= s1_sp_res;
     end
 
-end
+    //========================================================================
+    // Stage 3: add / subtract (all three results computed in parallel)
+    //========================================================================
+    wire        same_sign = (s2_big_sign == s2_small_sign);
 
+    wire [28:0] sum_c  = {1'b0, s2_big}   + {1'b0, s2_small};
+    wire [28:0] d_bs_c = {1'b0, s2_big}   - {1'b0, s2_small};
+    wire [28:0] d_sb_c = {1'b0, s2_small} - {1'b0, s2_big};
+    wire        neg_c  = d_bs_c[28];
 
-// Stage 1 registers
-always @(posedge clk) begin
+    wire [27:0] res_c      = same_sign ? sum_c[27:0]
+                                       : (neg_c ? d_sb_c[27:0] : d_bs_c[27:0]);
+    wire        res_sign_c = same_sign ? s2_big_sign
+                                       : (neg_c ? s2_small_sign : s2_big_sign);
 
-    if (rst) begin
-        aligned_fraction_stage1 <= 28'b0;
-        aligned_acc_stage1      <= 28'b0;
-        common_exponent_stage1  <= 9'sd0;
+    // Exponent-derived constants for S4 (computed in parallel with the adder).
+    // s2_exp is in [-126, 127].
+    wire [9:0] avail_full = {s2_exp[8], s2_exp} + 10'd126;        // 0..253
+    wire [4:0] avail_c    = (avail_full >= 10'd31) ? 5'd31 : avail_full[4:0];
+    wire [7:0] ebias_c    = s2_exp[7:0] + 8'd127;                 // E+127
+    wire [7:0] ebias1_c   = s2_exp[7:0] + 8'd128;                 // E+128 (carry case)
+    wire       emax_c     = (s2_exp == 9'sd127);
 
-        fraction_sign_stage1 <= 1'b0;
-        acc_sign_stage1      <= 1'b0;
-        product_class_stage1 <= ZERO;
+    reg [27:0] s3_sum;
+    reg        s3_sign;
+    reg [7:0]  s3_ebias, s3_ebias1;
+    reg [4:0]  s3_avail;
+    reg        s3_emax;
+    reg        s3_sp_flag;
+    reg [31:0] s3_sp_res;
 
-        acc_is_nan_stage1  <= 1'b0;
-        acc_is_inf_stage1  <= 1'b0;
-        acc_is_zero_stage1 <= 1'b0;
-        acc_value_stage1   <= 32'b0;
-
-        valid_stage1 <= 1'b0;
-    end
-    else begin
-
-        valid_stage1 <= en;
-
-        if (en) begin
-            aligned_fraction_stage1 <= aligned_fraction_comb;
-            aligned_acc_stage1      <= aligned_acc_comb;
-            common_exponent_stage1  <= common_exponent_comb;
-
-            fraction_sign_stage1 <= fraction_sign;
-            acc_sign_stage1      <= acc_sign;
-            product_class_stage1 <= product_class;
-
-            acc_is_nan_stage1  <= acc_is_nan;
-            acc_is_inf_stage1  <= acc_is_inf;
-            acc_is_zero_stage1 <= acc_is_zero;
-            acc_value_stage1   <= acc_in_fp32;
-        end
-    end
-end
-
-
-// Stage 2 registers
-reg [28:0] result_sum_stage2;
-reg result_sign_stage2;
-reg signed [8:0] common_exponent_stage2;
-
-reg fraction_sign_stage2;
-reg acc_sign_stage2;
-reg [2:0] product_class_stage2;
-
-reg acc_is_nan_stage2;
-reg acc_is_inf_stage2;
-reg acc_is_zero_stage2;
-reg [31:0] acc_value_stage2;
-
-reg valid_stage2;
-
-//====================================================
-// Stage 2: Add or Subtract Aligned Significands
-//====================================================
-
-function [29:0] adder;
-
-    input [27:0] fraction_significand;
-    input fraction_sign;
-    input [27:0] acc_significand;
-    input acc_sign;
-
-    reg [28:0] result_sum;
-    reg result_sign;
-    reg [28:0] difference;
-
-    begin
-        result_sum  = 29'b0;
-        result_sign = 1'b0;
-        difference  = 29'b0;
-
-        if (fraction_sign == acc_sign) begin
-            result_sum =
-                {1'b0, fraction_significand}
-              + {1'b0, acc_significand};
-
-            result_sign = fraction_sign;
-        end
-        else begin
-            difference =
-                {1'b0, fraction_significand}
-              - {1'b0, acc_significand};
-
-            if (difference[28] == 1'b0) begin
-                result_sum  = difference;
-                result_sign = fraction_sign;
-            end
-            else begin
-                result_sum =
-                    {1'b0,
-                     (~difference[27:0] + 28'd1)};
-
-                result_sign = acc_sign;
-            end
-        end
-
-        adder = {result_sign, result_sum};
+    always @(posedge clk) begin
+        s3_sum     <= res_c;
+        s3_sign    <= res_sign_c;
+        s3_ebias   <= ebias_c;
+        s3_ebias1  <= ebias1_c;
+        s3_avail   <= avail_c;
+        s3_emax    <= emax_c;
+        s3_sp_flag <= s2_sp_flag;
+        s3_sp_res  <= s2_sp_res;
     end
 
-endfunction
+    //========================================================================
+    // Stage 4: normalize (LZC + one shift, clamped at the subnormal boundary)
+    //========================================================================
+    wire        carry    = s3_sum[27];
+    wire        sum_zero = ~|s3_sum;
 
+    wire [4:0]  lz       = lzc27(s3_sum[26:0]);
+    wire        clamp    = (s3_avail < lz);          // result will be subnormal
+    wire [4:0]  sh       = clamp ? s3_avail : lz;
 
-wire [29:0] adder_result_comb;
-wire [28:0] result_sum_comb;
-wire result_sign_comb;
+    wire [27:0] shl      = s3_sum << sh;
+    wire [25:0] frac_nc  = shl[25:0];
+    wire [25:0] frac_c   = {s3_sum[26:2], s3_sum[1] | s3_sum[0]};
 
-assign adder_result_comb =
-    adder(
-        aligned_fraction_stage1,
-        fraction_sign_stage1,
-        aligned_acc_stage1,
-        acc_sign_stage1
-    );
+    // Biased exponent field: 0 for subnormal / zero
+    wire [7:0]  expf_nc  = (clamp | sum_zero) ? 8'h00
+                                              : (s3_ebias - {3'b000, sh});
 
-assign result_sign_comb = adder_result_comb[29];
-assign result_sum_comb  = adder_result_comb[28:0];
+    wire [25:0] n_frac_c = carry ? frac_c      : frac_nc;
+    wire [7:0]  n_expf_c = carry ? s3_ebias1   : expf_nc;
+    wire        n_ovf_c  = carry & s3_emax;
+    wire        n_sign_c = sum_zero ? 1'b0 : s3_sign;   // exact cancel -> +0
 
+    reg [25:0] s4_frac;
+    reg [7:0]  s4_expf;
+    reg        s4_sign;
+    reg        s4_ovf;
+    reg        s4_sp_flag;
+    reg [31:0] s4_sp_res;
 
-// Stage 2 registers
-always @(posedge clk) begin
-
-    if (rst) begin
-        result_sum_stage2      <= 29'b0;
-        result_sign_stage2     <= 1'b0;
-        common_exponent_stage2 <= 9'sd0;
-
-        fraction_sign_stage2 <= 1'b0;
-        acc_sign_stage2      <= 1'b0;
-        product_class_stage2 <= ZERO;
-
-        acc_is_nan_stage2  <= 1'b0;
-        acc_is_inf_stage2  <= 1'b0;
-        acc_is_zero_stage2 <= 1'b0;
-        acc_value_stage2   <= 32'b0;
-
-        valid_stage2 <= 1'b0;
-    end
-    else begin
-
-        valid_stage2 <= valid_stage1;
-
-        if (valid_stage1) begin
-            result_sum_stage2      <= result_sum_comb;
-            result_sign_stage2     <= result_sign_comb;
-            common_exponent_stage2 <= common_exponent_stage1;
-
-            fraction_sign_stage2 <= fraction_sign_stage1;
-            acc_sign_stage2      <= acc_sign_stage1;
-            product_class_stage2 <= product_class_stage1;
-
-            acc_is_nan_stage2  <= acc_is_nan_stage1;
-            acc_is_inf_stage2  <= acc_is_inf_stage1;
-            acc_is_zero_stage2 <= acc_is_zero_stage1;
-            acc_value_stage2   <= acc_value_stage1;
-        end
+    always @(posedge clk) begin
+        s4_frac    <= n_frac_c;
+        s4_expf    <= n_expf_c;
+        s4_sign    <= n_sign_c;
+        s4_ovf     <= n_ovf_c;
+        s4_sp_flag <= s3_sp_flag;
+        s4_sp_res  <= s3_sp_res;
     end
 
-end
+    //========================================================================
+    // Stage 5: round (nearest-even) + pack + output register
+    //   {exp,frac} + round_up: a fraction carry ripples into the exponent,
+    //   which gives subnormal->normal and max-normal->inf automatically.
+    //========================================================================
+    wire        lsb      = s4_frac[3];
+    wire        guard    = s4_frac[2];
+    wire        rs       = s4_frac[1] | s4_frac[0];
+    wire        round_up = guard & (rs | lsb);
 
+    wire [30:0] rounded  = {s4_expf, s4_frac[25:3]} + {30'b0, round_up};
 
-// Stage 3 registers
-reg signed [8:0] normalized_exponent_stage3;
-reg [28:0] normalized_fraction_stage3;
-reg result_sign_stage3;
+    wire [31:0] packed_c = s4_ovf ? {s4_sign, 8'hFF, 23'b0}
+                                  : {s4_sign, rounded};
 
-reg fraction_sign_stage3;
-reg acc_sign_stage3;
-reg [2:0] product_class_stage3;
+    wire [31:0] result_c = s4_sp_flag ? s4_sp_res : packed_c;
 
-reg acc_is_nan_stage3;
-reg acc_is_inf_stage3;
-reg acc_is_zero_stage3;
-reg [31:0] acc_value_stage3;
-
-reg valid_stage3;
-
- function [37:0] normalization_fp32 (input [28:0] result_sum, input signed [8:0] common_exponent);
-        
-        reg [28:0] variable_fraction;
-        reg signed [8:0] variable_exponent;
-        integer i;
-        begin
-            variable_exponent = common_exponent;
-            variable_fraction = result_sum;
-            if( variable_fraction == 29'b0)begin
-                variable_exponent = 9'sd0;
-            end
-            else if (result_sum[27] == 1'b1) begin
-                variable_fraction = result_sum >> 1;
-                variable_fraction[0] = result_sum[1]|result_sum[0];
-                variable_exponent = variable_exponent + 9'sd1;
-            end
-            else
-            begin
-                
-                if(variable_fraction[26:11] == 16'b0)
-                begin
-                    variable_fraction = variable_fraction<<16;
-                    variable_exponent = variable_exponent - 9'sd16;
-                end
-
-                if(variable_fraction[26:19] == 8'b0)
-                begin
-                    variable_fraction = variable_fraction<<8;
-                    variable_exponent = variable_exponent - 9'sd8;
-                end
-
-                if(variable_fraction[26:23] == 4'b0)
-                begin
-                    variable_fraction = variable_fraction<<4;
-                    variable_exponent = variable_exponent - 9'sd4;
-                end
-
-                if(variable_fraction[26:25] == 2'b0)
-                begin
-                    variable_fraction = variable_fraction<<2;
-                    variable_exponent = variable_exponent - 9'sd2;
-                end
-                if(variable_fraction[26] == 1'b0)
-                begin
-                    variable_fraction = variable_fraction<<1;
-                    variable_exponent = variable_exponent - 9'sd1;
-                end
-            
-            end
-            
-
-            normalization_fp32 = { variable_exponent, variable_fraction};
-        end 
-        endfunction
-
-
-// Normalization combinational logic
-wire [37:0] normalization_result_comb;
-
-wire signed [8:0] normalized_exponent_comb;
-wire [28:0] normalized_fraction_comb;
-
-assign normalization_result_comb =
-    normalization_fp32(
-        result_sum_stage2,
-        common_exponent_stage2
-    );
-
-assign normalized_exponent_comb =
-    normalization_result_comb[37:29];
-
-assign normalized_fraction_comb =
-    normalization_result_comb[28:0];
-
-    // Stage 3 registers
-always @(posedge clk) begin
-
-    if (rst) begin
-        normalized_exponent_stage3 <= 9'sd0;
-        normalized_fraction_stage3 <= 29'b0;
-        result_sign_stage3         <= 1'b0;
-
-        fraction_sign_stage3 <= 1'b0;
-        acc_sign_stage3      <= 1'b0;
-        product_class_stage3 <= ZERO;
-
-        acc_is_nan_stage3  <= 1'b0;
-        acc_is_inf_stage3  <= 1'b0;
-        acc_is_zero_stage3 <= 1'b0;
-        acc_value_stage3   <= 32'b0;
-
-        valid_stage3 <= 1'b0;
-    end
-    else begin
-
-        valid_stage3 <= valid_stage2;
-
-        if (valid_stage2) begin
-            normalized_exponent_stage3 <=
-                normalized_exponent_comb;
-
-            normalized_fraction_stage3 <=
-                normalized_fraction_comb;
-
-            result_sign_stage3 <= result_sign_stage2;
-
-            fraction_sign_stage3 <= fraction_sign_stage2;
-            acc_sign_stage3      <= acc_sign_stage2;
-            product_class_stage3 <= product_class_stage2;
-
-            acc_is_nan_stage3  <= acc_is_nan_stage2;
-            acc_is_inf_stage3  <= acc_is_inf_stage2;
-            acc_is_zero_stage3 <= acc_is_zero_stage2;
-            acc_value_stage3   <= acc_value_stage2;
-        end
-    end
-
-end
-
-function [31:0] pack_fp32(input result_sign, input signed [8:0] unbiased_exponent, input [28:0] normalized_fraction);
-
-        reg [23:0] significand;
-        reg [24:0] rounded_significand;
-
-        reg [28:0] subnormal_fraction;
-        reg [23:0]subnormal_significand;
-        reg signed [8:0] subnormal_shift;
-        reg[7:0] biased_exponent;
-        reg signed[8:0] final_exponent;
-
-        begin
-            if (normalized_fraction == 29'b0)begin
-                pack_fp32 = 32'b0;
-            end
-            else if(unbiased_exponent < -9'sd126)begin
-                subnormal_shift = -9'sd126 - unbiased_exponent;
-                subnormal_fraction = shift_right_sticky(normalized_fraction,subnormal_shift);
-
-                subnormal_significand = {1'b0, subnormal_fraction[25:3]};
-                if(subnormal_fraction[2] && (subnormal_fraction[1]||subnormal_fraction[0]||subnormal_fraction[3]))begin
-                    subnormal_significand = subnormal_significand + 24'd1;
-                end
-                if(subnormal_significand[23])begin
-                    pack_fp32 = {result_sign,8'h01,23'b0};
-                end
-                else begin
-                    pack_fp32 = {result_sign,8'h00,subnormal_significand[22:0]};
-                end
-            end
-            else begin
-                significand = normalized_fraction[26:3];
-                rounded_significand = {1'b0, significand};
-                final_exponent = unbiased_exponent;
-                if(normalized_fraction[2] && (normalized_fraction[1]||normalized_fraction[0]||normalized_fraction[3]))begin
-                    rounded_significand = rounded_significand + 25'd1;
-                end
-
-                if(rounded_significand[24])begin
-                    rounded_significand = rounded_significand >>1;
-                    final_exponent = final_exponent + 9'sd1;
-                end
-
-                if(final_exponent > 9'sd127)begin
-                    pack_fp32 = {result_sign,8'hFF, 23'b0};
-                end
-                else begin
-                    biased_exponent = final_exponent + 9'sd127;
-                    pack_fp32 = {result_sign, biased_exponent, rounded_significand[22:0]};
-                end
-            end
-        end
-        endfunction
-
-        //====================================================
-// Stage 4: Round and Pack
-//====================================================
-
-wire [31:0] packed_result_comb;
-reg special_case_comb;
-reg [31:0] special_result_comb;
-wire [31:0] selected_result_comb;
-
-assign packed_result_comb =
-    pack_fp32(
-        result_sign_stage3,
-        normalized_exponent_stage3,
-        normalized_fraction_stage3
-    );
-
-always @(*) begin
-
-    special_case_comb  = 1'b0;
-    special_result_comb = 32'b0;
-
-    // NaN handling
-    if (acc_is_nan_stage3 ||
-        (product_class_stage3 == NaN)) begin
-
-        special_case_comb  = 1'b1;
-        special_result_comb = 32'h7FC00000;
-    end
-
-    // Accumulator is infinity
-    else if (acc_is_inf_stage3) begin
-
-        special_case_comb = 1'b1;
-
-        // Infinity plus opposite-sign infinity = NaN
-        if ((product_class_stage3 == INFINITY) &&
-            (acc_sign_stage3 != fraction_sign_stage3)) begin
-
-            special_result_comb = 32'h7FC00000;
-        end
-        else begin
-            special_result_comb =
-                {acc_sign_stage3, 8'hFF, 23'b0};
-        end
-    end
-
-    // Product is infinity
-    else if (product_class_stage3 == INFINITY) begin
-
-        special_case_comb  = 1'b1;
-        special_result_comb =
-            {fraction_sign_stage3, 8'hFF, 23'b0};
-    end
-
-    // Product is zero
-    else if (product_class_stage3 == ZERO) begin
-
-        special_case_comb = 1'b1;
-
-        if (acc_is_zero_stage3)
-            special_result_comb = 32'b0;
-        else
-            special_result_comb = acc_value_stage3;
-    end
-
-end
-
-assign selected_result_comb =
-    special_case_comb ?
-    special_result_comb :
-    packed_result_comb;
-
-    // Final accumulator register
-always @(posedge clk) begin
-
+    always @(posedge clk) begin
     if (rst) begin
         acc_out_fp32 <= 32'b0;
+        valid_out    <= 1'b0;
     end
-    else if (valid_stage3) begin
-        acc_out_fp32 <= selected_result_comb;
-    end
+    else begin
+        valid_out <= v4;
 
+        if (v4)
+            acc_out_fp32 <= result_c;
+    end
 end
+
 endmodule
