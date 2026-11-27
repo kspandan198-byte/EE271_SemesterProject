@@ -61,7 +61,7 @@ module FP32_ACC(
         reg sticky_value;
 
         begin
-            shifted_value = 29'b0;
+            shifted_value = value;
             sticky_value = 1'b0;
             
             if(|shift_amount[8:5])begin
